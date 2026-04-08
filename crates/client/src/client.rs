@@ -4,7 +4,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
 };
 use tcp_header::TcpHeader;
-use tracing::{debug, error, info, instrument};
+use tracing::{debug, info, instrument};
 
 pub struct Client {
     pub state: ClientState,
@@ -20,9 +20,7 @@ impl Client {
         let soc = UdpSocket::bind(c)?;
         soc.connect(s)?;
 
-        let mut rng = rand::rng();
-
-        let isn = rng.random::<u16>();
+        let isn = rand::rng().random::<u16>();
 
         Ok(Client {
             state: ClientState::Closed,
