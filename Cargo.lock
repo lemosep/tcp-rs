@@ -384,7 +384,11 @@ dependencies = [
 name = "server"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "rand",
  "tcp_header",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
