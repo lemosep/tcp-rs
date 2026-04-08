@@ -10,8 +10,7 @@ use crate::client::Client;
 pub mod client;
 
 #[derive(Parser, Debug)]
-#[command(name = "tcp-rs")]
-#[command(about = "A TCP simulator")]
+#[command(name = "client")]
 struct Args {
     //Client Address
     #[arg(short = 'c', long = "client")]
