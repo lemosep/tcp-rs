@@ -13,6 +13,11 @@ pub struct Client {
     pub soc: UdpSocket,
     pub seq_num: u16,
     pub ack_num: u16,
+    pub cwnd: u32,
+    pub ssthresh: u32,
+    pub mss: u32,
+    pub last_byte_sent: u32,
+    pub last_byte_acked: u32,
 }
 
 impl Client {
@@ -29,6 +34,11 @@ impl Client {
             soc,
             seq_num: isn,
             ack_num: 0,
+            cwnd: todo!(),
+            ssthresh: todo!(),
+            mss: todo!(),
+            last_byte_sent: todo!(),
+            last_byte_acked: todo!(),
         })
     }
 

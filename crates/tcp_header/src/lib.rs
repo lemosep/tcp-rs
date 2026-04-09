@@ -1,3 +1,5 @@
+// Constants
+
 pub const HEADER_LEN: usize = 8;
 const MAX_13_BIT_INTEGER: u16 = 0x1FFF;
 
@@ -132,5 +134,21 @@ impl TcpHeader {
             syn: false,
             fin: true,
         }
+    }
+
+    pub fn data(seq_num: u16, ack_num: u16, data_len: u16) -> Result<Self, HeaderError> {
+        if data_len > MAX_13_BIT_INTEGER {
+            return Err(HeaderError::DataLenTooLarge(data_len));
+        }
+
+        Ok(Self {
+            seq_num,
+            ack_num,
+            window: 0,
+            data_len,
+            ack: false,
+            syn: false,
+            fin: false,
+        })
     }
 }
