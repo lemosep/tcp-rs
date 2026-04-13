@@ -29,5 +29,8 @@ fn main() -> std::io::Result<()> {
     let mut client = Client::new(args.client, args.server)?;
     client.attempt_twh()?;
 
+    let data = [0u8; 12288];
+    client.send_data(&data)?;
+
     Ok(())
 }
