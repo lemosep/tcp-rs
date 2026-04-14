@@ -1,8 +1,5 @@
-// @Copyright Eduardo Lemos Paschoalini.
-// Licensed by the MIT license.
-
 use clap::Parser;
-use std::net::SocketAddr;
+use std::{net::SocketAddr, process::exit};
 use tracing_subscriber;
 
 use crate::client::Client;
@@ -21,16 +18,15 @@ struct Args {
     server: SocketAddr,
 }
 
-fn main() -> std::io::Result<()> {
+fn main() {
     tracing_subscriber::fmt::init();
 
     let args = Args::parse();
 
-    let mut client = Client::new(args.client, args.server)?;
-    client.attempt_twh()?;
+    let mut client = Client::new(args.client, args.server).unwrap();
+    client.attempt_twh().unwrap();
 
     let data = [0u8; 12288];
-    client.send_data(&data)?;
-
-    Ok(())
+    client.send_data(&data).unwrap();
+    exit(1);
 }
