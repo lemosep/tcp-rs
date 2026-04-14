@@ -1,5 +1,4 @@
 // Constants
-
 pub const HEADER_LEN: usize = 8;
 const MAX_13_BIT_INTEGER: u16 = 0x1FFF;
 
@@ -125,6 +124,18 @@ impl TcpHeader {
     }
 
     pub fn fin(seq_num: u16, ack_num: u16) -> Self {
+        Self {
+            seq_num,
+            ack_num,
+            window: 0,
+            data_len: 0,
+            ack: true,
+            syn: false,
+            fin: true,
+        }
+    }
+
+    pub fn fin_ack(seq_num: u16, ack_num: u16) -> Self {
         Self {
             seq_num,
             ack_num,

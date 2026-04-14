@@ -1,6 +1,6 @@
-use std::net::SocketAddr;
-
 use clap::Parser;
+use std::net::SocketAddr;
+use std::process::exit;
 use tracing_subscriber;
 
 use crate::server::Server;
@@ -14,13 +14,14 @@ struct Args {
     #[arg(short = 'a', long = "address")]
     addr: SocketAddr,
 }
-fn main() -> std::io::Result<()> {
+fn main() {
     tracing_subscriber::fmt().init();
 
     let args = Args::parse();
 
-    let mut server = Server::new(args.addr)?;
-    server.accept()?;
+    let mut server = Server::new(args.addr).unwrap();
+    server.listen().unwrap();
+    server.receive_segments().unwrap();
 
-    Ok(())
+    exit(0);
 }

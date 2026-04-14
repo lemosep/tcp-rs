@@ -1,4 +1,3 @@
-use rand::RngExt;
 use std::{
     collections::VecDeque,
     io::{self},
@@ -7,6 +6,7 @@ use std::{
 };
 use tcp_header::TcpHeader;
 use tracing::{debug, info, instrument};
+use utils::*;
 
 const MSS: usize = 1024;
 
@@ -28,7 +28,7 @@ impl Client {
         let soc = UdpSocket::bind(c)?;
         soc.connect(s)?;
 
-        let isn = rand::rng().random::<u16>();
+        let isn = generate_isn();
 
         Ok(Client {
             state: ClientState::Closed,
@@ -60,17 +60,31 @@ impl Client {
     }
 
     /// ## Description
+    /// Finishes established connection.
+    fn close_connection(&mut self) -> io::Result<()> {
+        info!("closing connection");
+
+        self.send_fin()?;
+        self.wait_fin_ack()?;
+        self.send_ack()?;
+
+        self.state = ClientState::Closed;
+
+        info!("Connection closed, terminating process...");
+
+        Ok(())
+    }
+
+    /// ## Description
     /// The client will send the first segment from the TWH
     /// containing a SYN segment
     #[instrument(skip(self))]
     fn send_syn(&mut self) -> io::Result<()> {
         let syn = TcpHeader::syn(self.seq_num);
 
-        info!(seq = self.seq_num, "sending SYN");
+        info!(seq = self.seq_num, ack = self.ack_num, "sending SYN");
 
-        let bytes = syn
-            .to_bytes()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+        let bytes = header_to_bytes(&syn)?;
 
         self.soc.send(&bytes)?;
 
@@ -78,28 +92,20 @@ impl Client {
         Ok(())
     }
 
+    #[instrument(skip(self))]
     fn wait_syn_ack(&mut self) -> io::Result<()> {
         let mut buf = [0u8; 1500];
         let n = self.soc.recv(&mut buf)?;
 
-        let hdr = TcpHeader::parse_slice(&buf[..n])
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-
+        let hdr = parse_tcp_header(&buf[..n])?;
         debug!(?hdr, "received packet");
-
         if !(hdr.syn && hdr.ack) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Expected SYN + ACK",
             ));
         }
-
-        if hdr.ack_num != self.seq_num.wrapping_add(1) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid acknowledgement number in SYN + ACK",
-            ));
-        }
+        validate_ack_num(hdr.ack_num, self.seq_num.wrapping_add(1))?;
 
         info!(
             seq = hdr.seq_num,
@@ -113,31 +119,59 @@ impl Client {
         Ok(())
     }
 
+    #[instrument(skip(self))]
+    fn send_fin(&mut self) -> io::Result<()> {
+        let fin = TcpHeader::fin(self.seq_num, self.ack_num);
+        let bytes = header_to_bytes(&fin)?;
+
+        info!(seq = self.seq_num, ack = self.ack_num, "sending FIN");
+
+        self.soc.send(&bytes)?;
+        self.state = ClientState::FinSent;
+        Ok(())
+    }
+
+    #[instrument(skip(self))]
+    fn wait_fin_ack(&mut self) -> io::Result<()> {
+        let mut buf = [0u8; 1500];
+        let n = self.soc.recv(&mut buf)?;
+
+        let hdr = parse_tcp_header(&buf[..n])?;
+
+        debug!(?hdr, "received packet");
+
+        if !(hdr.fin && hdr.ack) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected FIN + ACK",
+            ));
+        }
+
+        validate_ack_num(hdr.ack_num, self.seq_num.wrapping_add(1))?;
+
+        info!(
+            seq = hdr.seq_num,
+            ack = hdr.ack_num,
+            "received valid FIN+ACK"
+        );
+
+        self.ack_num = hdr.seq_num.wrapping_add(1);
+        self.seq_num = self.seq_num.wrapping_add(1);
+        Ok(())
+    }
+
+    #[instrument(skip(self))]
     fn send_ack(&mut self) -> io::Result<()> {
         let ack = TcpHeader::ack(self.seq_num, self.ack_num);
 
         info!(seq = self.seq_num, ack = self.ack_num, "sending ACK");
 
-        let bytes = ack
-            .to_bytes()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-
+        let bytes = header_to_bytes(&ack)?;
         self.soc.send(&bytes)?;
         Ok(())
     }
 
-    #[instrument(skip(self))]
-    fn send_fin(&mut self) -> io::Result<()> {
-        let bytes = TcpHeader::fin(self.seq_num, self.ack_num)
-            .to_bytes()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-
-        info!(seq = self.seq_num, ack = self.ack_num, "sending FIN");
-
-        self.soc.send(&bytes)?;
-        Ok(())
-    }
-
+    #[instrument(skip(self, data))]
     pub fn send_data(&mut self, data: &[u8]) -> io::Result<()> {
         let sgmts = segment_data(data, MSS);
         let mut in_flight: VecDeque<InFlightSegment> = VecDeque::new();
@@ -166,13 +200,11 @@ impl Client {
                 .set_read_timeout(Some(Duration::from_millis(500)))?;
 
             // Two events can happen, either we receive an ack
-            // or the given timeout expires, then retransmission
+            // or the given timeout expires, then retransmission.
             let mut buf = [0u8; 1500];
             match self.soc.recv_from(&mut buf) {
                 Ok(n) => {
-                    let hdr = TcpHeader::parse_slice(&buf[..n.0]).map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}"))
-                    })?;
+                    let hdr = parse_tcp_header(&buf[..n.0])?;
 
                     if !hdr.ack {
                         return Err(io::Error::new(
@@ -207,28 +239,28 @@ impl Client {
                 Err(e) => return Err(e),
             }
         }
+        // No more packets to send nor to receive, close connection
+        self.soc.set_read_timeout(None)?;
+        self.close_connection()?;
         Ok(())
     }
 
+    #[instrument(skip(self, payload))]
     fn send_data_segment(&self, seq: u16, payload: &[u8]) -> io::Result<()> {
         let mut sgmt: Vec<u8> = Vec::new();
 
-        let hdr_bytes = TcpHeader::data(seq, self.ack_num, payload.len() as u16)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?
-            .to_bytes()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
+        let data = TcpHeader::data(seq, self.ack_num, payload.len() as u16)
+            .map_err(|e| header_error_to_io(e))?;
 
-        sgmt.extend_from_slice(&hdr_bytes);
+        let bytes = header_to_bytes(&data)?;
+
+        sgmt.extend_from_slice(&bytes);
         sgmt.extend_from_slice(payload);
 
         self.soc.send(&sgmt)?;
 
-        info!(
-            seq,
-            ack = self.ack_num,
-            data_len = payload.len(),
-            "sent data segment"
-        );
+        let len = payload.len();
+        info!(seq, ack = self.ack_num, data_len = len, "sent data segment");
 
         Ok(())
     }
@@ -243,15 +275,11 @@ pub enum ClientState {
     Closed,
     SynSent,
     Established,
+    FinSent,
 }
 
 pub struct InFlightSegment {
     pub seq_num: u16,
     pub data: Vec<u8>,
     pub sent_at: Instant,
-}
-
-pub enum SegmentType {
-    Data,
-    Fin,
 }

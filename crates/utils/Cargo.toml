@@ -1,0 +1,8 @@
+[package]
+name = "utils"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tcp_header = { path = "../tcp_header" }
+rand = "0.10.0"
