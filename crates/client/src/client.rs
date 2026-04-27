@@ -1,3 +1,4 @@
+use rand::RngExt;
 use std::{
     collections::VecDeque,
     io::{self},
@@ -5,10 +6,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tcp_header::TcpHeader;
-use tracing::{debug, info, instrument};
+use tracing::{debug, info, instrument, warn};
 use utils::*;
 
 const MSS: usize = 1024;
+
+/// Simulated packet loss rate for initial sends (not retransmissions).
+/// Set to 0.0 to disable loss simulation.
+const SIM_LOSS_RATE: f64 = 0.1;
 
 pub struct Client {
     pub state: ClientState,
@@ -37,11 +42,81 @@ impl Client {
             soc,
             seq_num: isn,
             ack_num: 0,
-            cwnd: 1024,
+            cwnd: MSS as u32, // start at 1 MSS
             ssthresh: 15360,
             last_byte_sent: 0,
             last_byte_acked: 0,
         })
+    }
+
+    /// Returns whether we are currently in slow start or congestion avoidance.
+    fn congestion_mode(&self) -> CongestionMode {
+        if self.cwnd < self.ssthresh {
+            CongestionMode::SlowStart
+        } else {
+            CongestionMode::CongestionAvoidance
+        }
+    }
+
+    /// Grows CWND on each ACK according to the current congestion mode:
+    /// - Slow start:           CWND += 1 MSS
+    /// - Congestion avoidance: CWND += MSS² / CWND
+    fn grow_cwnd(&mut self) {
+        let old_cwnd = self.cwnd;
+        let mode = self.congestion_mode();
+
+        match mode {
+            CongestionMode::SlowStart => {
+                self.cwnd += MSS as u32;
+                let new_mode = self.congestion_mode();
+                if new_mode == CongestionMode::CongestionAvoidance {
+                    info!(
+                        old_cwnd = old_cwnd,
+                        cwnd = self.cwnd,
+                        ssthresh = self.ssthresh,
+                        "CWND crossed ssthresh — switching to congestion avoidance"
+                    );
+                } else {
+                    info!(
+                        old_cwnd = old_cwnd,
+                        cwnd = self.cwnd,
+                        ssthresh = self.ssthresh,
+                        mode = "slow_start",
+                        "CWND grew by 1 MSS"
+                    );
+                }
+            }
+            CongestionMode::CongestionAvoidance => {
+                // Increment = MSS² / CWND  (fractional increase per ACK)
+                let increment = ((MSS * MSS) as u32).max(1) / self.cwnd.max(1);
+                self.cwnd += increment;
+                info!(
+                    old_cwnd = old_cwnd,
+                    cwnd = self.cwnd,
+                    ssthresh = self.ssthresh,
+                    increment,
+                    mode = "congestion_avoidance",
+                    "CWND grew"
+                );
+            }
+        }
+    }
+
+    /// Reacts to a timeout: TCP Tahoe behaviour — halve ssthresh, reset CWND to 1 MSS.
+    fn on_timeout(&mut self) {
+        let old_cwnd = self.cwnd;
+        let old_ssthresh = self.ssthresh;
+
+        self.ssthresh = (self.cwnd / 2).max(2 * MSS as u32);
+        self.cwnd = MSS as u32;
+
+        warn!(
+            old_cwnd,
+            old_ssthresh,
+            cwnd = self.cwnd,
+            ssthresh = self.ssthresh,
+            "timeout: CWND reset to 1 MSS, ssthresh halved"
+        );
     }
 
     /// ## Description
@@ -177,13 +252,21 @@ impl Client {
         let mut in_flight: VecDeque<InFlightSegment> = VecDeque::new();
         let mut current_segment = 0;
 
+        info!(
+            cwnd = self.cwnd,
+            ssthresh = self.ssthresh,
+            total_segments = sgmts.len(),
+            "starting data transfer"
+        );
+
         loop {
-            // Send data as long as CWND isn't full and there's no more data to send.
-            while (in_flight.len()) * MSS <= self.cwnd as usize && current_segment < sgmts.len() {
+            // Send as many segments as CWND allows.
+            while in_flight.len() * MSS <= self.cwnd as usize && current_segment < sgmts.len() {
                 let pl = &sgmts[current_segment];
                 let seq_before = self.seq_num;
 
-                self.send_data_segment(seq_before, pl)?;
+                // simulate_loss=true only for the initial send; retransmissions always go through.
+                self.send_data_segment(seq_before, pl, true)?;
 
                 in_flight.push_back(InFlightSegment {
                     seq_num: seq_before,
@@ -195,12 +278,10 @@ impl Client {
                 current_segment += 1;
             }
 
-            // 500ms timeout
+            // 500 ms receive timeout.
             self.soc
                 .set_read_timeout(Some(Duration::from_millis(500)))?;
 
-            // Two events can happen, either we receive an ack
-            // or the given timeout expires, then retransmission.
             let mut buf = [0u8; 1500];
             match self.soc.recv_from(&mut buf) {
                 Ok(n) => {
@@ -213,40 +294,96 @@ impl Client {
                         ));
                     }
 
+                    // Remove all segments acknowledged by this ACK.
+                    let mut acked_count: u32 = 0;
                     while let Some(front) = in_flight.front() {
                         if front.seq_num.wrapping_add(front.data.len() as u16) <= hdr.ack_num {
                             in_flight.pop_front();
+                            acked_count += 1;
                         } else {
                             break;
                         }
+                    }
+
+                    if acked_count > 0 {
+                        info!(
+                            ack_num = hdr.ack_num,
+                            acked_segments = acked_count,
+                            in_flight = in_flight.len(),
+                            cwnd = self.cwnd,
+                            ssthresh = self.ssthresh,
+                            "ACK received"
+                        );
+                        self.grow_cwnd();
+                    } else {
+                        debug!(ack_num = hdr.ack_num, "duplicate or stale ACK, ignoring");
                     }
 
                     if current_segment >= sgmts.len() && in_flight.is_empty() {
                         break;
                     }
                 }
+
                 Err(e)
                     if e.kind() == io::ErrorKind::WouldBlock
                         || e.kind() == io::ErrorKind::TimedOut =>
                 {
                     if let Some(oldest) = in_flight.front() {
-                        info!(seq = oldest.seq_num, "timeout, retransmitting");
-                        self.send_data_segment(oldest.seq_num, &oldest.data.clone())?;
-                        // update sent_at so the next timeout is fresh
+                        warn!(
+                            seq = oldest.seq_num,
+                            cwnd = self.cwnd,
+                            ssthresh = self.ssthresh,
+                            "timeout — retransmitting oldest in-flight segment"
+                        );
+
+                        // Adjust congestion window before retransmitting.
+                        self.on_timeout();
+
+                        let retransmit_seq = oldest.seq_num;
+                        let retransmit_data = oldest.data.clone();
+
+                        // Retransmissions bypass loss simulation.
+                        self.send_data_segment(retransmit_seq, &retransmit_data, false)?;
+
+                        // Reset the timer for this segment.
                         in_flight.front_mut().unwrap().sent_at = Instant::now();
                     }
                 }
+
                 Err(e) => return Err(e),
             }
         }
-        // No more packets to send nor to receive, close connection
+
+        info!(
+            cwnd = self.cwnd,
+            ssthresh = self.ssthresh,
+            "data transfer complete"
+        );
+
         self.soc.set_read_timeout(None)?;
         self.close_connection()?;
         Ok(())
     }
 
+    /// ## Description
+    /// Sends a single data segment.
+    ///
+    /// When `simulate_loss` is `true` and `SIM_LOSS_RATE > 0.0`, the packet
+    /// may be silently dropped to simulate network loss, triggering a timeout
+    /// and retransmission on the next iteration.
     #[instrument(skip(self, payload))]
-    fn send_data_segment(&self, seq: u16, payload: &[u8]) -> io::Result<()> {
+    fn send_data_segment(&self, seq: u16, payload: &[u8], simulate_loss: bool) -> io::Result<()> {
+        if simulate_loss && SIM_LOSS_RATE > 0.0 {
+            if rand::rng().random_bool(SIM_LOSS_RATE) {
+                warn!(
+                    seq,
+                    loss_rate = SIM_LOSS_RATE,
+                    "simulated packet loss — segment dropped"
+                );
+                return Ok(());
+            }
+        }
+
         let mut sgmt: Vec<u8> = Vec::new();
 
         let data = TcpHeader::data(seq, self.ack_num, payload.len() as u16)
@@ -259,8 +396,12 @@ impl Client {
 
         self.soc.send(&sgmt)?;
 
-        let len = payload.len();
-        info!(seq, ack = self.ack_num, data_len = len, "sent data segment");
+        info!(
+            seq,
+            ack = self.ack_num,
+            data_len = payload.len(),
+            "sent data segment"
+        );
 
         Ok(())
     }
@@ -276,6 +417,12 @@ pub enum ClientState {
     SynSent,
     Established,
     FinSent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CongestionMode {
+    SlowStart,
+    CongestionAvoidance,
 }
 
 pub struct InFlightSegment {
