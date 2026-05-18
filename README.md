@@ -2,6 +2,16 @@
 
 A minimal TCP-like reliable protocol built on top of UDP, implemented in Rust. Implements slow start, congestion avoidance, retransmissions, and simulated packet/ACK loss for educational purposes.
 
+## Required tools
+
+It is necessary to have installed the Rust programming 
+language to run this repository, If you do not have Rust
+yet installed, simply run:
+
+```
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
 ## Usage
 
 ### Local execution
