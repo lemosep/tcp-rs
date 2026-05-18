@@ -26,7 +26,10 @@ fn main() {
     let mut client = Client::new(args.client, args.server).unwrap();
     client.attempt_twh().unwrap();
 
-    let data = [0u8; 12288];
+    // Change this for more visibility
+    // 100 segments - 102400
+    // 50 segments - 51200
+    let data = [0u8; 20480];
     client.send_data(&data).unwrap();
     exit(1);
 }

@@ -1,11 +1,12 @@
 use rand::RngExt;
+use std::collections::BTreeMap;
 use std::io::{self};
 use std::net::{SocketAddr, UdpSocket};
 use tcp_header::TcpHeader;
 use tracing::{debug, info, instrument, warn};
 use utils::*;
 
-const SIM_ACK_LOSS_RATE: f64 = 0.05;
+const SIM_ACK_LOSS_RATE: f64 = 0.03;
 
 pub struct Server {
     pub state: ServerState,
@@ -14,6 +15,7 @@ pub struct Server {
     pub seq_num: u16,
     pub ack_num: u16,
     pub expected_seq: u16,
+    pub out_of_order: BTreeMap<u16, Vec<u8>>,
 }
 
 impl Server {
@@ -28,6 +30,7 @@ impl Server {
             seq_num: isn,
             ack_num: 0,
             expected_seq: 0,
+            out_of_order: BTreeMap::new(),
         })
     }
 
@@ -123,6 +126,14 @@ impl Server {
             let hdr = parse_tcp_header(&buf[..n])?;
 
             if hdr.fin {
+                // Sanity check: FIN with non-empty buffer, means
+                // non treated losses
+                if !self.out_of_order.is_empty() {
+                    warn!(
+                        pending = self.out_of_order.len(),
+                        "FIN received with out-of-order buffer non-empty — undelivered gaps"
+                    );
+                }
                 self.ack_num = hdr.seq_num.wrapping_add(1);
                 break;
             }
@@ -130,21 +141,56 @@ impl Server {
             let payload = &buf[8..n];
 
             if hdr.seq_num == self.expected_seq {
+                // IN ORDER PATH
                 recv_buf.extend_from_slice(payload);
                 self.expected_seq = self.expected_seq.wrapping_add(payload.len() as u16);
 
-                info!(
-                    ack = self.expected_seq,
-                    received_total = recv_buf.len(),
-                    "in-order segment — sending ACK"
-                );
+                let mut drained = 0u32;
+                while let Some((&min_seq, _)) = self.out_of_order.iter().next() {
+                    if min_seq != self.expected_seq {
+                        break;
+                    }
+                    let (_, data) = self.out_of_order.pop_first().unwrap();
+                    let len = data.len() as u16;
+                    recv_buf.extend_from_slice(&data);
+                    self.expected_seq = self.expected_seq.wrapping_add(len);
+                    drained += 1;
+                }
+
+                if drained > 0 {
+                    info!(
+                        drained,
+                        new_expected = self.expected_seq,
+                        buffered_remaining = self.out_of_order.len(),
+                        received_total = recv_buf.len(),
+                        "in-order segment closed gap — drained buffered segments"
+                    );
+                } else {
+                    info!(
+                        ack = self.expected_seq,
+                        received_total = recv_buf.len(),
+                        "in-order segment — sending ACK"
+                    );
+                }
+
                 self.send_ack(peer)?;
             } else {
-                warn!(
-                    got_seq = hdr.seq_num,
-                    expected = self.expected_seq,
-                    "out-of-order segment — sending duplicate ACK"
-                );
+                // OUT OF ORDER PATH
+                if self.out_of_order.contains_key(&hdr.seq_num) {
+                    warn!(
+                        got_seq = hdr.seq_num,
+                        expected = self.expected_seq,
+                        "out-of-order segment (already buffered) — sending duplicate ACK"
+                    );
+                } else {
+                    self.out_of_order.insert(hdr.seq_num, payload.to_vec());
+                    warn!(
+                        got_seq = hdr.seq_num,
+                        expected = self.expected_seq,
+                        buffered = self.out_of_order.len(),
+                        "out-of-order segment — buffered, sending duplicate ACK"
+                    );
+                }
                 self.send_ack(peer)?;
             }
         }
